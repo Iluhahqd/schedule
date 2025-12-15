@@ -1,0 +1,219 @@
+name: Deploy to ScheduleBot
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Image tag / release version'
+        required: true
+        default: latest
+      environment:
+        description: 'Target environment'
+        required: true
+        type: choice
+        default: develop
+        options:
+          - develop
+          - prod
+      build_image:
+        description: 'Build & push Docker image'
+        required: true
+        type: boolean
+        default: true
+      deploy_stack:
+        description: 'Deploy selected image to server'
+        required: true
+        type: boolean
+        default: false
+      create_release:
+        description: 'Create GitHub Release with source zip (release branch only)'
+        required: true
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  packages: write
+
+env:
+  REGISTRY: ghcr.io
+  REPOSITORY: ${{ vars.REPOSITORY }}
+  IMAGE_NAME: ${{ format('{0}/{1}/{2}', 'ghcr.io', vars.REPOSITORY, inputs.environment) }}
+  IMAGE_TAG: ${{ inputs.version }}
+
+concurrency:
+  group: deploy-${{ inputs.environment }}
+  cancel-in-progress: true
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    if: ${{ inputs.build_image || inputs.deploy_stack }}
+    environment: ${{ inputs.environment }}
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Docker Buildx
+        if: ${{ inputs.build_image }}
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        if: ${{ inputs.build_image }}
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push Docker image
+        if: ${{ inputs.build_image }}
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: |
+            ${{ env.IMAGE_NAME }}:${{ env.IMAGE_TAG }}
+            ${{ env.IMAGE_NAME }}:latest
+
+      - name: Tag release commit
+        if: ${{ inputs.build_image && github.ref == 'refs/heads/release' }}
+        run: |
+          if git rev-parse "${{ env.IMAGE_TAG }}" >/dev/null 2>&1; then
+            echo "Tag ${{ env.IMAGE_TAG }} already exists, skipping."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git tag "${{ env.IMAGE_TAG }}"
+          git push origin "${{ env.IMAGE_TAG }}"
+
+      - name: Archive source code
+        if: ${{ inputs.build_image && github.ref == 'refs/heads/release' && inputs.create_release }}
+        run: git archive --format=zip --output schedulebot-${{ env.IMAGE_TAG }}.zip HEAD
+
+      - name: Create GitHub Release
+        if: ${{ inputs.build_image && github.ref == 'refs/heads/release' && inputs.create_release }}
+        id: release
+        uses: actions/create-release@v1
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tag_name: ${{ env.IMAGE_TAG }}
+          release_name: ScheduleBot ${{ env.IMAGE_TAG }}
+          draft: false
+          prerelease: false
+
+      - name: Upload source archive
+        if: ${{ inputs.build_image && github.ref == 'refs/heads/release' && inputs.create_release }}
+        uses: actions/upload-release-asset@v1
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          upload_url: ${{ steps.release.outputs.upload_url }}
+          asset_path: schedulebot-${{ env.IMAGE_TAG }}.zip
+          asset_name: schedulebot-${{ env.IMAGE_TAG }}.zip
+          asset_content_type: application/zip
+
+      - name: Generate .env from Environment secrets/vars
+        if: ${{ inputs.deploy_stack }}
+        run: |
+          cat <<'EOF' > .env
+          BOT_TOKEN=${{ secrets.BOT_TOKEN }}
+          DB_HOST=${{ vars.DB_HOST }}
+          DB_PORT=${{ vars.DB_PORT }}
+          DB_USER=${{ secrets.DB_USER }}
+          DB_PASSWORD=${{ secrets.DB_PASSWORD }}
+          DB_NAME=${{ vars.DB_NAME }}
+          ADMIN_USER_IDS=${{ vars.ADMIN_USER_IDS }}
+          API_USERNAME=${{ secrets.API_USERNAME }}
+          API_PASSWORD=${{ secrets.API_PASSWORD }}
+          RATE_LIMIT_MESSAGES=${{ vars.RATE_LIMIT_MESSAGES }}
+          RATE_LIMIT_WINDOW_SECONDS=${{ vars.RATE_LIMIT_WINDOW_SECONDS }}
+          BAN_DURATION_MINUTES=${{ vars.BAN_DURATION_MINUTES }}
+          BROADCAST_BATCH_SIZE=${{ vars.BROADCAST_BATCH_SIZE }}
+          BROADCAST_INTERVAL_SECONDS=${{ vars.BROADCAST_INTERVAL_SECONDS }}
+          MESSAGE_QUEUE_MAX_WORKERS=${{ vars.MESSAGE_QUEUE_MAX_WORKERS }}
+          MESSAGE_QUEUE_RATE_LIMIT=${{ vars.MESSAGE_QUEUE_RATE_LIMIT }}
+          INLINE_KEYBOARD_TTL_SECONDS=${{ vars.INLINE_KEYBOARD_TTL_SECONDS }}
+          BOT_IMAGE=${{ env.IMAGE_NAME }}:${{ env.IMAGE_TAG }}
+          EOF
+
+      - name: Upload project to server
+        if: ${{ inputs.deploy_stack }}
+        uses: appleboy/scp-action@v0.1.7
+        with:
+          host: ${{ secrets.DEPLOY_HOST }}
+          username: ${{ secrets.DEPLOY_USER }}
+          password: ${{ secrets.DEPLOY_PASSWORD }}
+          port: ${{ secrets.DEPLOY_PORT }}
+          source: .
+          target: /home/admin_bot/schedulebot
+          strip_components: 0
+          exclude: |
+            .git/
+            .github/
+            logs/
+
+      - name: Apply migrations
+        if: ${{ inputs.deploy_stack }}
+        uses: appleboy/ssh-action@v1.0.0
+        env:
+          BOT_IMAGE: ${{ env.IMAGE_NAME }}:${{ env.IMAGE_TAG }}
+          GHCR_USERNAME: ${{ github.repository_owner }}
+          GHCR_TOKEN: ${{ secrets.GHCR_PAT }}
+        with:
+          host: ${{ secrets.DEPLOY_HOST }}
+          username: ${{ secrets.DEPLOY_USER }}
+          password: ${{ secrets.DEPLOY_PASSWORD }}
+          port: ${{ secrets.DEPLOY_PORT }}
+          envs: BOT_IMAGE,GHCR_USERNAME,GHCR_TOKEN
+          script: |
+            set -Eeuo pipefail
+            WORKDIR="/home/admin_bot/schedulebot"
+            mkdir -p "${WORKDIR}/logs"
+            cd "${WORKDIR}"
+            if [ -n "${GHCR_USERNAME:-}" ] && [ -n "${GHCR_TOKEN:-}" ]; then
+              echo "${GHCR_TOKEN}" | docker login ghcr.io -u "${GHCR_USERNAME}" --password-stdin
+            fi
+            echo "Deploying image ${BOT_IMAGE}"
+            if [ ! -f .env ]; then
+              echo ".env file is missing on ${WORKDIR}" >&2
+              exit 1
+            fi
+            chmod 600 .env
+            docker compose pull
+            docker compose run --rm --pull always bot alembic upgrade head
+            
+      - name: Restart stack
+        if: ${{ inputs.deploy_stack }}
+        uses: appleboy/ssh-action@v1.0.0
+        env:
+          BOT_IMAGE: ${{ env.IMAGE_NAME }}:${{ env.IMAGE_TAG }}
+          GHCR_USERNAME: ${{ github.repository_owner }}
+          GHCR_TOKEN: ${{ secrets.GHCR_PAT }}
+        with:
+          host: ${{ secrets.DEPLOY_HOST }}
+          username: ${{ secrets.DEPLOY_USER }}
+          password: ${{ secrets.DEPLOY_PASSWORD }}
+          port: ${{ secrets.DEPLOY_PORT }}
+          envs: BOT_IMAGE,GHCR_USERNAME,GHCR_TOKEN
+          script: |
+            set -Eeuo pipefail
+            WORKDIR="/home/admin_bot/schedulebot"
+            mkdir -p "${WORKDIR}/logs"
+            cd "${WORKDIR}"
+            if [ -n "${GHCR_USERNAME:-}" ] && [ -n "${GHCR_TOKEN:-}" ]; then
+              echo "${GHCR_TOKEN}" | docker login ghcr.io -u "${GHCR_USERNAME}" --password-stdin
+            fi
+            echo "Restarting stack with image ${BOT_IMAGE}"
+            if [ ! -f .env ]; then
+              echo ".env file is missing on ${WORKDIR}" >&2
+              exit 1
+            fi
+            chmod 600 .env
+            docker compose up -d --pull always --remove-orphans
+
